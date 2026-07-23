@@ -1,4 +1,4 @@
-# Analyze My Claim API
+# Analyze WC Claim API
 
 A small FastAPI service that takes unstructured warranty repair-order (RO) text, uses an LLM
 (Claude) to extract structured claim data — including an independent VIN validity assessment —
@@ -15,8 +15,8 @@ cp .env.example .env
 # then edit .env and set ANTHROPIC_API_KEY=sk-ant-...
 ```
 
-An `ANTHROPIC_API_KEY` is only required to exercise the real `AnthropicLLMExtractor`. The test
-suite and local dev both work without one, via `FakeLLMExtractor` (see Design decisions below).
+An `ANTHROPIC_API_KEY` is only required to exercise the real `AnthropicClaimAnalyzer`. The test
+suite and local dev both work without one, via `FakeClaimAnalyzer` (see Design decisions below).
 
 ## Run
 
@@ -56,8 +56,9 @@ The API is then available at `http://localhost:8000`, same as running locally.
 venv/bin/pytest -v
 ```
 
-39 tests across VIN validation, extraction (including a mocked Anthropic client), the coverage
-stub, and full API request/response flows — all offline, no API key required.
+53 tests across VIN validation, extraction (including a mocked Anthropic client), the coverage
+stub, the LangGraph pipeline, and full API request/response flows — all offline, no API key
+required.
 
 ## Architecture
 

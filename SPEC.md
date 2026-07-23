@@ -1,4 +1,4 @@
-# SPEC — "Analyze My Claim" API
+# SPEC — "Analyze WC Claim" API
 
 ## 1. Purpose
 Accept unstructured warranty repair-order (RO) text, use an LLM to extract structured claim
