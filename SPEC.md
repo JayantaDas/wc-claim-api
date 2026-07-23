@@ -8,7 +8,7 @@ data (incl. VIN validation), call a warranty-coverage tool, and return a structu
 - Single FastAPI service.
 - One primary endpoint: `POST /analyze-claim`.
 - One bonus endpoint: `GET /claims/{claim_id}` (in-memory store).
-- LLM calls go through Anthropic API (Claude), via a swappable `LLMExtractor` interface.
+- LLM calls go through Anthropic API (Claude), via a swappable `ClaimAnalyzer` interface.
 - `check_warranty_coverage` is a stubbed tool — deterministic mock, not real logic.
 
 ## 3. Non-goals
@@ -26,9 +26,10 @@ app/
   models/
     schemas.py           # Pydantic request/response models
   services/
-    extraction.py        # LLMExtractor: prompt + call + parse + validate
+    extraction.py        # ClaimAnalyzer: one conversation, structured output + tool-use loop
     vin_validator.py      # WMI/check-digit/model-year logic, independent of LLM
-    coverage.py            # wraps check_warranty_coverage (stub) with error translation
+    coverage.py            # check_warranty_coverage (stub) + its Anthropic tool schema
+    pipeline.py            # LangGraph StateGraph: extract_and_find_coverage -> validate_vin
   store/
     claims_store.py       # in-memory dict-backed store, keyed by claim_id
   core/
@@ -38,6 +39,7 @@ tests/
   test_extraction.py
   test_vin_validator.py
   test_coverage.py
+  test_pipeline.py
   test_api.py
 README.md
 NOTES.md
@@ -85,9 +87,12 @@ Same shape as above, or 404 if not found.
 - Input: raw `ro_text`.
 - Output: strict JSON matching a Pydantic `ExtractedClaim` schema — via Claude's **structured
   output** feature (`output_config.format`, a JSON Schema), explicitly parsed (`json.loads`) and
-  validated (`ExtractedClaim(**data)`) in code. Extraction deliberately does **not** use tool-use
-  — that's reserved for the coverage step (§6a) so the two LLM interaction patterns in this
-  service are clearly distinguished.
+  validated (`ExtractedClaim(**data)`) in code. Structured output and the coverage tool (§6a) are
+  both used in the *same* conversation (see §6a) — earlier in development they were split into
+  two sequential LLM calls on the assumption that a forced tool call and `output_config.format`
+  couldn't coexist in one request; a later live-API test showed that assumption only held when
+  the tool was *forced*. With the tool merely declared (model decides whether to call it), both
+  work fine together, so the two were consolidated back into one conversation.
 - Prompt must instruct the model to:
   - Extract vin, year, make, model, mileage, repair_description, part_number, labor_hours.
   - Independently reason about VIN validity: WMI plausibility, model-year character (pos 10)
@@ -101,25 +106,29 @@ Same shape as above, or 404 if not found.
   This hybrid is a design decision worth calling out in NOTES.md.
 
 ## 6a. Coverage tool-call contract
-- `check_warranty_coverage` is invoked via Claude **tool-use** (forced `tool_choice`) as a
-  **second LLM call, run after extraction has produced the vehicle/repair fields it needs** —
-  not called directly from route code, and not folded into the extraction call. (An experiment
-  combining `output_config.format` with a declared tool in one request showed the model treats
-  structured output and tool-use as mutually exclusive per turn — it either answers with
-  schema-conforming text or calls a tool, never both — so genuinely getting one call to do both
-  isn't reliably achievable; two calls is the correct design here.)
-- Claude is given the tool's schema and the extracted vehicle/repair fields, and is forced to
-  emit exactly one `tool_use` call. The application then executes the real (stub)
-  `check_warranty_coverage` function client-side against the model's tool-call arguments — the
-  standard Anthropic tool-use pattern (model decides/formats the call, application executes it).
-  The function's actual return value, not any model commentary, is what the API returns.
-- A `CoverageChecker` interface (mirroring `LLMExtractor`) makes this swappable:
-  `AnthropicCoverageChecker` does the tool-use round trip; `FakeCoverageChecker` calls
-  `check_warranty_coverage` directly with no LLM involved, for tests/offline dev.
-- If the coverage tool-call's LLM request itself fails (network/timeout) or the model doesn't
-  call the tool, that degrades to null eligibility + a reason string — same graceful-degradation
-  philosophy as a `ValueError` from the stub (§7) — rather than a 502. Only an *extraction* call
-  failure is a 502.
+- `check_warranty_coverage` is invoked via Claude **tool-use**, declared (not forced) alongside
+  `output_config.format` in the **same conversation** as extraction — a single bounded
+  (max 3-turn) agentic loop in `ClaimAnalyzer.extract_and_find_coverage`, not a separate LLM call
+  and not called directly from route code. The prompt instructs the model to call the tool only
+  when vin/make/model/year/mileage/part_number were all confidently extracted (none null); if any
+  is null, the model skips the tool and answers directly.
+- If the model calls the tool, the application executes the real (stub) `check_warranty_coverage`
+  function client-side against the model's tool-call arguments — the standard Anthropic tool-use
+  pattern (model decides/formats the call, application executes it) — and sends the real result
+  back as a `tool_result`, so the model's next turn can produce its final structured-output
+  answer. The function's actual return value, not any model commentary, is what the API returns:
+  the application attaches `eligible`/`reason`/`warranty_type` onto the parsed `ExtractedClaim` in
+  code, never trusting the model to transcribe them itself.
+- `ClaimAnalyzer` is the swappable interface (mirroring the old `LLMExtractor`):
+  `AnthropicClaimAnalyzer` runs the real loop against the Anthropic API; `FakeClaimAnalyzer`
+  returns a canned `ExtractedClaim` (with coverage fields pre-set as needed) or raises, no LLM
+  involved, for tests/offline dev.
+- If the LLM call itself fails (network/timeout/API error), that's an `LLMCallError` → 502, same
+  as a plain extraction failure. If the model's tool-call arguments are malformed (missing/wrong
+  type) or the response is truncated at `max_tokens` before finishing, that's a
+  `MalformedExtractionError` → 200 with warnings (§7) rather than a crash. Coverage tool
+  `ValueError`s (bad VIN/make/model) still degrade to null eligibility + a reason string, same as
+  before.
 
 ## 7. Error handling (explicitly graded)
 | Failure | Behavior |

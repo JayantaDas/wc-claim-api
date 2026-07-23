@@ -67,10 +67,10 @@ app/
   api/routes.py           # POST /analyze-claim, GET /claims/{id} -- thin handlers
   models/schemas.py       # Pydantic request/response models
   services/
-    extraction.py         # LLMExtractor: structured output (no tool use), Anthropic/Fake impls
+    extraction.py         # ClaimAnalyzer: one conversation, structured output + a tool-use loop
     vin_validator.py       # Deterministic ISO 3779 VIN math, independent of the LLM
-    coverage.py             # check_warranty_coverage stub + CoverageChecker (tool-use) impls
-    pipeline.py              # LangGraph orchestration: extract -> validate_vin -> check_coverage
+    coverage.py             # check_warranty_coverage stub + its Anthropic tool schema
+    pipeline.py              # LangGraph orchestration: extract_and_find_coverage -> validate_vin
   store/claims_store.py   # In-memory dict-backed store, keyed by claim_id
   core/
     exceptions.py          # MalformedExtractionError, LLMCallError
@@ -94,36 +94,37 @@ tests/
   sources — this consistency was actually caught and fixed during development, when a manual
   smoke test surfaced a case where the old logic reported `vin_valid: true` while still listing
   an issue.
-- **Swappable `LLMExtractor`, no tool-use for extraction.** `AnthropicLLMExtractor` calls Claude
-  with structured output (`output_config.format`, a JSON Schema) rather than a tool call, so
-  extraction is plain-text JSON that we explicitly parse (`json.loads`) and validate
-  (`ExtractedClaim(**data)`) ourselves — deliberately visible parsing/validation/graceful-failure
-  steps rather than an opaque tool-call round trip. `FakeLLMExtractor` is a deterministic stand-in
-  used by the whole test suite and as a local-dev fallback, so nothing about running or testing
-  the service depends on having a live API key.
-- **Coverage *is* a tool call, on purpose — the opposite pattern from extraction — and runs as a
-  second LLM call after extraction.** `AnthropicCoverageChecker` gives Claude the
-  `check_warranty_coverage` tool schema and forces exactly one tool call (`tool_choice`); the
-  model's tool-call arguments are then used to invoke the real (stub)
-  `check_warranty_coverage` Python function client-side, and that function's actual return
-  value — not anything the model said — is what the API returns. `FakeCoverageChecker` calls the
-  stub directly with no LLM involved, mirroring `FakeLLMExtractor`'s role for tests/offline dev.
-  If the coverage LLM call itself fails, that degrades to null eligibility + a reason (same
-  philosophy as a coverage `ValueError`) rather than a 502 — only an *extraction* call failure is
-  a 502, per SPEC §7.
-  - **Why two calls, not one:** a live experiment combining `output_config.format` (structured
-    output) with a declared tool in a single request showed the model treats the two as mutually
-    exclusive per turn — across repeated runs it either answered with schema-conforming text and
-    silently skipped the tool, or called the tool and produced no structured text at all, never
-    both together. So reliably getting one call to both extract *and* genuinely invoke the
-    coverage tool isn't achievable; two calls, run sequentially, is the correct design here.
+- **One conversation, two deliberately different mechanisms.** `AnthropicClaimAnalyzer
+  .extract_and_find_coverage` runs a single, bounded (max 3 turns) tool-use loop that does both
+  jobs in one continuous exchange:
+  - **Extraction** uses Claude's **structured-output** feature (`output_config.format`, a JSON
+    Schema), so the model's final answer is schema-conforming JSON that the app still explicitly
+    parses (`json.loads`) and validates (`ExtractedClaim(**data)`) rather than trusting blindly.
+  - **Coverage** uses **tool-use**: the model is given the `check_warranty_coverage` tool and
+    instructed to call it only when vin/make/model/year/mileage/part_number were all confidently
+    extracted. If it calls the tool, the app executes the *real* stub function against the
+    model's proposed arguments, feeds the real result back as a `tool_result`, and the model's
+    subsequent turn produces the final structured-output extraction. The app — not the model —
+    attaches the real `eligible`/`reason`/`warranty_type` onto that final `ExtractedClaim`, so
+    those fields are always exactly what `check_warranty_coverage()` returned, never something
+    the model transcribed itself.
+  - **Why one call, not two:** an earlier version of this ran extraction and coverage as two
+    separate sequential LLM calls, reasoning that combining `output_config.format` with a
+    declared tool in one request wouldn't work reliably. Live testing against the real API
+    disproved that — the model handles a tool declared alongside a structured-output schema fine,
+    calling the tool first and returning schema-conforming JSON on the turn after the tool
+    result — so the two were consolidated into the single agentic loop described above, cutting
+    the LLM calls needed for a claim with all six coverage fields present from two to one.
+  - `FakeClaimAnalyzer` is a deterministic stand-in used by the whole test suite and as a
+    local-dev fallback (configurable to return a canned result or raise), so nothing about running
+    or testing the service depends on having a live API key.
 - **LangGraph orchestration (stretch).** `app/services/pipeline.py` sequences
-  `extract -> validate_vin -> check_coverage` as a `StateGraph` instead of the route handler
-  calling each service directly. Conditional edges route straight to `END` when extraction fails
-  (malformed output or an LLM call error) or when a field the coverage tool needs is missing —
-  same behavior and error handling as before, just expressed as graph structure rather than
-  imperative `if`/`else` in the route. `routes.py` stays thin: build a `claim_id`, call
-  `run_pipeline(...)`, translate the resulting state into an HTTP response.
+  `extract_and_find_coverage -> validate_vin` as a `StateGraph` instead of the route handler
+  calling each service directly. There's no separate `check_coverage` node — coverage is resolved
+  inside the single agentic loop above, so the graph only needs a conditional edge routing
+  straight to `END` when extraction fails (malformed output or an LLM call error). `routes.py`
+  stays thin: build a `claim_id`, call `run_pipeline(...)`, translate the resulting state into an
+  HTTP response.
 - **Error handling philosophy** (see SPEC.md §7 for the full table): client input problems and
   downstream tool problems degrade to null fields + warnings with an HTTP 200, rather than
   crashing the request. Only a malformed/garbage LLM response, an unresolvable VIN, or a coverage

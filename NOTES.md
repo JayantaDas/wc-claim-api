@@ -1,38 +1,58 @@
 # AI tool usage
 
-**Tool used:** Claude Code (Anthropic's CLI coding agent), driven interactively.
+**Tool used:** Claude Code (Anthropic's CLI coding agent), driven interactively for the entire
+session — planning, implementation, testing, debugging, and docs.
 
 ## How it was used
 
-1. **Planning first.** Before any code was written, Claude Code was asked to turn the existing
-   `SPEC.md`/`REQUIREMENTS.md` into a concrete, ordered execution plan (`Plan.md`), covering
-   scope decisions (core checklist first; Docker and a LangGraph refactor as optional stretch
-   goals afterward) and how to handle not having a live `ANTHROPIC_API_KEY` yet (build the
-   `LLMExtractor` interface with a fake implementation so the app and tests run fully offline).
-2. **Phase-by-phase execution with review gates.** Rather than generating the whole app in one
-   shot, each phase of the plan (schemas, VIN validator, extraction service, coverage stub,
-   claims store, logging, routes/wiring, tests, docs) was implemented, smoke-tested, and
-   explicitly checked off one at a time, with the developer reviewing and approving before moving
-   to the next phase.
+1. **Planning first.** Before any code was written, Claude Code turned the existing
+   `SPEC.md`/`REQUIREMENTS.md` into a concrete, ordered execution plan (`PLAN.md`), covering scope
+   decisions (core checklist first; Docker and a LangGraph refactor as stretch goals afterward)
+   and how to handle not having a live `ANTHROPIC_API_KEY` yet (build the `ClaimAnalyzer` interface
+   with a fake implementation so the app and tests run fully offline).
+2. **Phase-by-phase execution with review gates.** Each phase of the plan (schemas, VIN validator,
+   extraction service, coverage stub, claims store, logging, routes/wiring, tests, docs, then the
+   Docker and LangGraph stretch goals) was implemented, smoke-tested, and explicitly checked off
+   one at a time, with the developer reviewing and approving before moving to the next phase.
 3. **Model selection.** Claude Code consulted its own current model-reference material to pick
-   `claude-opus-4-8` as the extraction model, rather than relying on a possibly-stale
-   hardcoded guess.
-4. **Verification at every step**, not just at the end: each service module was exercised
-   directly (e.g. the VIN checksum math was checked against a known-good VIN and against the
-   sample RO's VIN, which turns out to have a genuinely invalid real-world checksum and became a
-   convenient built-in "bad VIN" test fixture), and the fully wired API was smoke-tested via
-   `TestClient` against all of the SPEC §7/§8 error-handling and acceptance scenarios before the
-   formal `pytest` suite was written.
-5. **A real bug was caught this way, not just imagined test cases.** The end-to-end smoke test in
-   Phase 8 surfaced a case where the VIN-merge logic could report `vin_valid: true` while still
-   listing an issue (a year-character mismatch that wasn't factored into the validity boolean).
-   Claude Code identified the inconsistency from the test output, fixed
-   `merge_vin_validation` so `vin_valid` is always exactly "no issues found," and re-ran the
-   smoke test to confirm the fix before moving on.
+   `claude-opus-4-8` as the extraction model, rather than relying on a possibly-stale hardcoded
+   guess.
+4. **Verification at every step**, not just at the end: each service module was exercised directly
+   (e.g. the VIN checksum math was checked against a known-good VIN and against the sample RO's
+   VIN, which turns out to have a genuinely invalid real-world checksum and became a convenient
+   built-in "bad VIN" test fixture), and the fully wired API was smoke-tested via `TestClient`
+   against all of the SPEC §7/§8 error-handling and acceptance scenarios before the formal `pytest`
+   suite was written.
+5. **The LLM-interaction design changed based on evidence, not guesswork.** The first working
+   version split extraction and coverage into two separate, sequential LLM calls, on the reasoning
+   that a single request couldn't reliably combine Claude's structured-output feature
+   (`output_config.format`) with a declared tool. Once a live `ANTHROPIC_API_KEY` was available,
+   Claude Code ran that assumption against the real API instead of leaving it as a guess, found it
+   didn't hold, and consolidated both calls into one bounded (max 3-turn) agentic tool-use loop in
+   `app/services/extraction.py` — the model extracts fields, optionally calls
+   `check_warranty_coverage`, and gives its final structured-output answer, all in one
+   conversation. `README.md`/`ARCHITECTURE.md` were updated to match; this file's earlier draft
+   still described the two-call design after the code had moved past it, and was corrected here.
+6. **Real bugs were caught through actual runs, not just imagined test cases.**
+   - An end-to-end smoke test surfaced a case where the VIN-merge logic could report
+     `vin_valid: true` while still listing an issue (a year-character mismatch not factored into
+     the validity boolean). Claude Code identified the inconsistency from the test output, fixed
+     `merge_vin_validation` so `vin_valid` is always exactly "no issues found," and re-ran the
+     smoke test to confirm.
+   - Testing against the live API also surfaced failure modes that only show up with a real model
+     in the loop — a response truncated at `max_tokens` before finishing, and a tool call with
+     missing/wrong-typed arguments — both now handled explicitly (raised as
+     `MalformedExtractionError` with a specific message) instead of surfacing as an unhandled
+     exception or a generic 500.
+7. **Docker validated without native Docker.** With no Docker daemon available on this machine,
+   the container setup was validated by reproducing the same steps (fresh venv, install from
+   `requirements.txt`, run against the fake analyzer) rather than skipping verification entirely.
 
 ## What Claude Code generated vs. what was human-directed
 
 All application code, tests, and documentation in this repository were generated by Claude Code.
 The architecture, scope decisions, error-handling philosophy, and acceptance criteria were set by
 the pre-existing `SPEC.md`/`REQUIREMENTS.md` (also drafted with AI assistance) and by the
-developer's phase-by-phase review and go-ahead throughout the session.
+developer's phase-by-phase review and go-ahead throughout the session. Design choices that
+depended on how the real Anthropic API actually behaves (item 5 above) were settled by testing
+against the live API rather than by assumption.

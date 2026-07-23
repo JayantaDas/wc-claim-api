@@ -146,6 +146,8 @@ Route handlers stay thin: parse → call services → assemble → return.
   New `tests/test_pipeline.py` (6 tests) exercises the graph directly (happy path, malformed
   extraction, LLM call error, missing-field skip, bad-checksum VIN, coverage `ValueError`); all
   45 pre-existing tests continued to pass unchanged through the new orchestration. 51 tests total.
+  (Superseded by Post-refactor #4 below, which collapses this back to 2 nodes -- see that entry
+  for the current shape of `pipeline.py`.)
 
 ## Post-Phase-10 refactor: extraction/coverage LLM interaction patterns swapped
 Requested after the core checklist (Phases 1-10) was already green, before starting the Docker/
@@ -221,6 +223,41 @@ rather than re-derived:
   hence 51 vs 49). Live-verified: exactly 2 `POST api.anthropic.com/v1/messages` calls per request,
   in the correct order (extraction, then the forced coverage tool call), confirmed via log
   inspection.
+
+## Post-refactor #4 (final): re-consolidated to 1 LLM call -- #3's mutual-exclusivity premise
+didn't hold up under closer live testing
+The #3 experiment forced the tool call (`tool_choice`) *and* always declared it, on every request
+-- that combination is what collided with `output_config.format`. Re-tested with the tool merely
+*declared* (not forced) and only expected to be called conditionally (model's own choice, per the
+prompt, when all 6 coverage fields are non-null), alongside `output_config.format` for the final
+answer: the model handled both fine in one conversation -- calling the tool on the turn it has
+enough data, then returning schema-conforming JSON on the very next turn once the `tool_result`
+comes back. That reopened the 1-call design, this time built as a genuine bounded (max 3-turn)
+agentic loop rather than a single forced-everything request:
+- `app/services/extraction.py`: `LLMExtractor`/`AnthropicLLMExtractor`/`FakeLLMExtractor` replaced
+  again by `ClaimAnalyzer`/`AnthropicClaimAnalyzer`/`FakeClaimAnalyzer`
+  (`extract_and_find_coverage`). One conversation: turn 1 gets `output_config.format` +
+  `tools=[check_warranty_coverage schema]` (declared, not forced); if the model calls the tool,
+  the app executes the real stub against its arguments and sends back a real `tool_result`; the
+  model's next turn produces the final structured-output JSON. The app attaches the real
+  `eligible`/`reason`/`warranty_type` onto the parsed `ExtractedClaim` in code, never trusting
+  anything the model might say about the outcome.
+- `app/services/coverage.py`: `CoverageChecker`/`AnthropicCoverageChecker`/`FakeCoverageChecker`
+  removed again (no longer a separate LLM-calling step); `check_warranty_coverage`, `get_coverage`,
+  `CoverageResult` untouched; tool schema exported as `COVERAGE_TOOL_NAME`/`COVERAGE_TOOL_SCHEMA`.
+- `app/services/pipeline.py` back to 2 nodes (`extract_and_find_coverage -> validate_vin`).
+  `app/api/routes.py` back to one `get_claim_analyzer` dependency.
+- Two new failure modes surfaced by live testing against the real model and handled explicitly
+  (both raise `MalformedExtractionError` rather than crashing or returning a confusing error):
+  a response truncated at `max_tokens` before finishing (`stop_reason == "max_tokens"`), and a
+  tool call with missing/wrong-typed arguments (`get_coverage(**tool_use_block.input)` raising).
+- `tests/conftest.py`, `test_extraction.py`, `test_coverage.py`, `test_pipeline.py`, `test_api.py`
+  rewritten for `ClaimAnalyzer`, plus new tests for the two failure modes above. 53 tests total,
+  all passing. Live-verified: exactly one `POST api.anthropic.com/v1/messages` call per request
+  for the happy path (confirmed via log inspection), with the tool called mid-conversation when
+  warranted.
+- `SPEC.md` §6/§6a and `README.md`'s design-decisions section were updated to describe this final
+  architecture instead of #3's.
 
 ## Verification
 1. `venv/bin/pip install -r requirements.txt`.
